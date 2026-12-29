@@ -34,6 +34,7 @@ import (
 	"time"
 
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/rivo/tview"
 )
 
 const (
@@ -70,13 +71,13 @@ var registryIcons = map[string]string{
 	"sundaeswap":       "🍨",
 	"vyfinance":        "🔵",
 	"wingriders":       "🦸",
-	"aadafinance":      "🏦",
+	"lenfi":            "🏦",
 	"axo":              "🪓",
 	"charli3":          "🔮",
 	"cherrylend":       "🍒",
 	"coinecta":         "🚀",
-	"cswap":            "🔄",
-	"djed":             "🪙",
+	"cswapdex":         "🔄",
+	"djedstablecoin":   "🪙",
 	"fluidtokens":      "🌊",
 	"geniusyield":      "🧞",
 	"hydra":            "🐉",
@@ -137,18 +138,53 @@ func newRegistryEntry(projectName string) registryEntry {
 	if !ok {
 		icon = registryFallbackIcon
 	}
-	return registryEntry{Name: projectName, Icon: icon}
+	// The name reaches a tview text view with dynamic colors on, so strip
+	// markup and line breaks that would restyle the screen.
+	name := tview.Escape(strings.Join(strings.Fields(projectName), " "))
+	return registryEntry{Name: name, Icon: icon}
 }
 
-// isScriptHashHex reports whether s is a 28-byte hash in lowercase hex. The
-// registry also holds longer values in its scriptHash field that are not
-// script hashes.
-func isScriptHashHex(s string) bool {
-	if len(s) != scriptHashHexLen {
-		return false
+// paymentScriptHash returns the payment script hash held in a registry
+// scriptHash value. Most values are the 28-byte hash in hex; some are that hash
+// followed by a second 28-byte hash (the staking script) and are reduced to
+// the first. Other lengths are not script hashes and return false.
+func paymentScriptHash(s string) (string, bool) {
+	s = strings.ToLower(s)
+	if len(s) != scriptHashHexLen && len(s) != 2*scriptHashHexLen {
+		return "", false
 	}
-	_, err := hex.DecodeString(s)
-	return err == nil
+	s = s[:scriptHashHexLen]
+	if _, err := hex.DecodeString(s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+var errArchiveTooLarge = errors.New("registry archive exceeds size limit")
+
+// boundedReader reads at most limit bytes and then fails with
+// errArchiveTooLarge if more data follows. io.LimitReader would report io.EOF
+// there, which a tar reader accepts as the end of a complete archive.
+type boundedReader struct {
+	r    io.Reader
+	left int64
+}
+
+func (b *boundedReader) Read(p []byte) (int, error) {
+	if b.left <= 0 {
+		var one [1]byte
+		n, err := b.r.Read(one[:])
+		if n > 0 {
+			return 0, errArchiveTooLarge
+		}
+		return 0, err
+	}
+	if int64(len(p)) > b.left {
+		p = p[:b.left]
+	}
+	n, err := b.r.Read(p)
+	b.left -= int64(n)
+	return n, err
 }
 
 // ParseRegistry builds a Registry from a gzipped tarball of the registry
@@ -161,7 +197,8 @@ func ParseRegistry(r io.Reader) (*Registry, error) {
 		return nil, fmt.Errorf("opening registry archive: %w", err)
 	}
 	defer gz.Close()
-	tr := tar.NewReader(io.LimitReader(gz, registryMaxArchiveBytes))
+	bounded := &boundedReader{r: gz, left: registryMaxArchiveBytes}
+	tr := tar.NewReader(bounded)
 	reg := &Registry{
 		scripts:   make(map[string]registryEntry),
 		addresses: make(map[string]registryEntry),
@@ -192,6 +229,10 @@ func ParseRegistry(r io.Reader) (*Registry, error) {
 		files++
 		reg.add(dapp)
 	}
+	// The tar end marker can arrive before gzip has checked its trailer.
+	if _, err := io.Copy(io.Discard, bounded); err != nil {
+		return nil, fmt.Errorf("reading registry archive: %w", err)
+	}
 	if files == 0 {
 		return nil, errors.New("registry archive has no dApp files")
 	}
@@ -202,8 +243,7 @@ func (r *Registry) add(dapp registryDApp) {
 	entry := newRegistryEntry(dapp.ProjectName)
 	for _, script := range dapp.Scripts {
 		for _, v := range script.Versions {
-			hash := strings.ToLower(v.ScriptHash)
-			if isScriptHashHex(hash) {
+			if hash, ok := paymentScriptHash(v.ScriptHash); ok {
 				if _, ok := r.scripts[hash]; !ok {
 					r.scripts[hash] = entry
 				}
@@ -280,6 +320,30 @@ func registryCachePath() (string, error) {
 	return filepath.Join(dir, "txtop", "crfa-registry.tar.gz"), nil
 }
 
+// writeFileAtomic replaces path with data through a temporary file, so a
+// failed write leaves the previous file intact.
+func writeFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".crfa-registry-*")
+	if err != nil {
+		return err
+	}
+	_, err = tmp.Write(data)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), path)
+	}
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+	}
+	return err
+}
+
 // LoadRegistry fetches the registry from url and caches the archive on disk.
 // When the fetch fails it falls back to the cached archive, so lookups keep
 // working offline; the fetch error is returned only if there is no cache.
@@ -288,10 +352,8 @@ func LoadRegistry(ctx context.Context, url string) (*Registry, error) {
 	cachePath, cacheErr := registryCachePath()
 	if err == nil {
 		if cacheErr == nil {
-			if mkErr := os.MkdirAll(filepath.Dir(cachePath), 0o700); mkErr == nil {
-				if wErr := os.WriteFile(cachePath, raw, 0o600); wErr != nil {
-					slog.Warn("Failed to cache CRFA registry", "error", wErr)
-				}
+			if wErr := writeFileAtomic(cachePath, raw); wErr != nil {
+				slog.Warn("Failed to cache CRFA registry", "error", wErr)
 			}
 		}
 		return reg, nil
@@ -315,4 +377,38 @@ func LoadRegistry(ctx context.Context, url string) (*Registry, error) {
 // registryFromAddress returns the registry match for an output address.
 func registryFromAddress(addr lcommon.Address) (registryEntry, bool) {
 	return activeRegistry.Load().Lookup(addr)
+}
+
+// iconFromAddresses returns the icon for a transaction's output addresses.
+// A built-in match on any output wins over registry matches; within a kind the
+// last matching output wins. registryIcon and registryName are set only when
+// the registry supplied the icon.
+func iconFromAddresses(
+	addrs []lcommon.Address,
+) (icon, matched, registryIcon, registryName string) {
+	var rIcon, rAddr, rName string
+	for _, a := range addrs {
+		addr := a.String()
+		if i := iconFromOutputAddress(addr); i != "" {
+			icon, matched = i, addr
+		} else if entry, ok := registryFromAddress(a); ok {
+			rIcon, rAddr, rName = entry.Icon, addr, entry.Name
+		}
+	}
+	if icon == "" && rIcon != "" {
+		return rIcon, rAddr, rIcon, rName
+	}
+	return icon, matched, "", ""
+}
+
+// resolveProtocolLabel names the protocol for icon. A registry match supplies
+// its project name when txtop has no label for the icon, or only the generic
+// one.
+func resolveProtocolLabel(icon, registryIcon, registryName string) string {
+	label := protocolLabelForIcon(icon)
+	if registryName != "" && icon == registryIcon &&
+		(label == "" || icon == registryFallbackIcon) {
+		return registryName
+	}
+	return label
 }

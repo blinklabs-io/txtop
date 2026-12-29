@@ -1206,7 +1206,7 @@ func newTxFromLedger(ltx ledger.Transaction, size int) Tx {
 	// icon detection (precedence preserved)
 	icon := ""
 	matchedAddr := ""
-	registryName := ""
+	var registryIcon, registryName string
 	if md != nil {
 		if isMateriosMetadata(md) {
 			icon = "Ⓜ️"
@@ -1215,17 +1215,13 @@ func newTxFromLedger(ltx ledger.Transaction, size int) Tx {
 			icon = i
 		}
 	}
+	outAddrs := make([]lcommon.Address, 0, len(ltx.Outputs()))
 	for _, out := range ltx.Outputs() {
-		addr := out.Address().String()
-		if i := iconFromOutputAddress(addr); i != "" {
-			icon = i
-			matchedAddr = addr
-			registryName = ""
-		} else if entry, ok := registryFromAddress(out.Address()); ok {
-			icon = entry.Icon
-			matchedAddr = addr
-			registryName = entry.Name
-		}
+		outAddrs = append(outAddrs, out.Address())
+	}
+	if i, a, rIcon, rName := iconFromAddresses(outAddrs); i != "" {
+		icon, matchedAddr = i, a
+		registryIcon, registryName = rIcon, rName
 	}
 	for _, out := range ltx.Outputs() {
 		if sa := out.Address().StakeAddress(); sa != nil {
@@ -1240,10 +1236,7 @@ func newTxFromLedger(ltx ledger.Transaction, size int) Tx {
 	}
 	tx.Icon = icon
 	tx.MatchedAddress = matchedAddr
-	tx.ProtocolLabel = protocolLabelForIcon(icon)
-	if registryName != "" && icon == registryFallbackIcon {
-		tx.ProtocolLabel = registryName
-	}
+	tx.ProtocolLabel = resolveProtocolLabel(icon, registryIcon, registryName)
 
 	// inputs
 	for _, in := range ltx.Inputs() {

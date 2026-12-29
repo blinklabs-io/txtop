@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -29,6 +30,7 @@ import (
 	"testing"
 
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/rivo/tview"
 )
 
 const (
@@ -163,6 +165,7 @@ func TestLoadRegistryFallsBackToCache(t *testing.T) {
 	cacheHome := t.TempDir()
 	t.Setenv("XDG_CACHE_HOME", cacheHome)
 	t.Setenv("HOME", cacheHome)
+	t.Setenv("LocalAppData", cacheHome)
 	archive := registryTestTarball(t, map[string]string{
 		"reg/dApps/Minswap.json": `{"projectName":"Minswap"}`,
 	})
@@ -185,5 +188,167 @@ func TestLoadRegistryFallsBackToCache(t *testing.T) {
 	reg, err := LoadRegistry(context.Background(), srv.URL)
 	if err != nil || reg == nil {
 		t.Fatalf("expected cached registry, got %v", err)
+	}
+}
+
+func TestPaymentScriptHash(t *testing.T) {
+	h := strings.Repeat("ab", 28)
+	long := h + strings.Repeat("cd", 28)
+	for _, tc := range []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{h, h, true},
+		{strings.ToUpper(h), h, true},
+		{long, h, true},
+		{h[:54], "", false},
+		{h + "ab", "", false},
+		{strings.Repeat("zz", 28), "", false},
+		{"", "", false},
+	} {
+		got, ok := paymentScriptHash(tc.in)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("paymentScriptHash(%q) = %q, %v", tc.in, got, ok)
+		}
+	}
+}
+
+func TestLookupMatchesConcatenatedScriptHash(t *testing.T) {
+	scriptAddr := mustAddress(t, registryTestScriptAddr)
+	hash := scriptAddr.PaymentKeyHash()
+	body := fmt.Sprintf(
+		`{"projectName":"Minswap","scripts":[{"versions":[{"scriptHash":%q}]}]}`,
+		hex.EncodeToString(hash[:])+strings.Repeat("00", 28),
+	)
+	reg, err := ParseRegistry(registryTestTarball(t, map[string]string{
+		"reg/dApps/Minswap.json": body,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reg.Lookup(scriptAddr); !ok {
+		t.Error("address with a 112-character registry scriptHash not matched")
+	}
+}
+
+func TestParseRegistryRejectsCorruptGzipTrailer(t *testing.T) {
+	r := registryTestTarball(t, map[string]string{
+		"reg/dApps/Minswap.json": `{"projectName":"Minswap"}`,
+	})
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[len(raw)-8] ^= 0xff
+	if _, err := ParseRegistry(bytes.NewReader(raw)); err == nil {
+		t.Error("expected error for a bad gzip checksum")
+	}
+}
+
+func TestBoundedReader(t *testing.T) {
+	over := &boundedReader{r: strings.NewReader("0123456789"), left: 5}
+	if _, err := io.ReadAll(over); err != errArchiveTooLarge {
+		t.Errorf("over limit: err = %v, want errArchiveTooLarge", err)
+	}
+	exact := &boundedReader{r: strings.NewReader("01234"), left: 5}
+	got, err := io.ReadAll(exact)
+	if err != nil || string(got) != "01234" {
+		t.Errorf("at limit: got %q, %v", got, err)
+	}
+}
+
+func TestNewRegistryEntrySanitizesName(t *testing.T) {
+	entry := newRegistryEntry("[red]Evil\nName")
+	if strings.ContainsAny(entry.Name, "\n\r") {
+		t.Errorf("name %q keeps a line break", entry.Name)
+	}
+	if want := tview.Escape("[red]Evil Name"); entry.Name != want {
+		t.Errorf("name = %q, want %q", entry.Name, want)
+	}
+}
+
+func TestRegistryIconKeysMatchRegistryNames(t *testing.T) {
+	for name, want := range map[string]string{
+		"Lenfi":           "🏦",
+		"CSWAP DEX":       "🔄",
+		"Djed StableCoin": "🪙",
+	} {
+		if got := newRegistryEntry(name).Icon; got != want {
+			t.Errorf("icon for %q = %q, want %q", name, got, want)
+		}
+	}
+}
+
+func TestResolveProtocolLabel(t *testing.T) {
+	if got := resolveProtocolLabel("🔮", "🔮", "Charli3"); got != "Charli3" {
+		t.Errorf("mapped icon without label = %q, want Charli3", got)
+	}
+	if got := resolveProtocolLabel(
+		registryFallbackIcon, registryFallbackIcon, "Some Project",
+	); got != "Some Project" {
+		t.Errorf("fallback icon = %q, want project name", got)
+	}
+	if got := resolveProtocolLabel("🐱", "", ""); got != "Minswap" {
+		t.Errorf("built-in icon = %q, want Minswap", got)
+	}
+	if got := resolveProtocolLabel("🏛️", "🔮", "Charli3"); got != "Governance" {
+		t.Errorf("overridden icon = %q, want Governance", got)
+	}
+}
+
+func TestIconFromAddressesPrefersBuiltIn(t *testing.T) {
+	hash := bytes.Repeat([]byte{0x42}, 28)
+	regOnly, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeScriptNone,
+		lcommon.AddressNetworkMainnet, hash, nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := activeRegistry.Load()
+	t.Cleanup(func() { activeRegistry.Store(prev) })
+	reg, err := ParseRegistry(registryTestTarball(t, map[string]string{
+		"reg/dApps/Charli3.json": fmt.Sprintf(
+			`{"projectName":"Charli3","scripts":[{"versions":[`+
+				`{"scriptHash":%q}]}]}`, hex.EncodeToString(hash)),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeRegistry.Store(reg)
+
+	builtin := mustAddress(t, registryTestScriptAddr)
+	icon, _, rIcon, _ := iconFromAddresses([]lcommon.Address{builtin, regOnly})
+	if icon != "🐱" || rIcon != "" {
+		t.Errorf("built-in then registry: icon %q registryIcon %q", icon, rIcon)
+	}
+	icon, _, rIcon, rName := iconFromAddresses([]lcommon.Address{regOnly})
+	if icon != "🔮" || rIcon != "🔮" || rName != "Charli3" {
+		t.Errorf("registry only: %q %q %q", icon, rIcon, rName)
+	}
+}
+
+func TestWriteFileAtomicKeepsOldFileOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cache")
+	if err := writeFileAtomic(path, []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(path, []byte("new")); err == nil {
+		t.Fatal("expected rename onto a directory to fail")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Errorf("temporary file left behind: %v", entries)
 	}
 }
