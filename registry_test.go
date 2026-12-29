@@ -335,20 +335,22 @@ func TestWriteFileAtomicKeepsOldFileOnFailure(t *testing.T) {
 	if err := writeFileAtomic(path, []byte("old")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Skip("cannot make the directory read-only")
 	}
-	if err := os.Mkdir(path, 0o700); err != nil {
-		t.Fatal(err)
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if probe, err := os.CreateTemp(dir, "probe-*"); err == nil {
+		_ = probe.Close()
+		t.Skip("directory permissions are not enforced")
 	}
 	if err := writeFileAtomic(path, []byte("new")); err == nil {
-		t.Fatal("expected rename onto a directory to fail")
+		t.Fatal("expected the write into a read-only directory to fail")
 	}
-	entries, err := os.ReadDir(dir)
+	got, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 {
-		t.Errorf("temporary file left behind: %v", entries)
+	if string(got) != "old" {
+		t.Errorf("cache = %q after a failed write, want %q", got, "old")
 	}
 }
