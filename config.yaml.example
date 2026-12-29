@@ -11,6 +11,7 @@ app:
   max_backoff: 30  # Max backoff delay in seconds
   max_displayed_transactions: 100  # Max transactions to display
   sort_by: "size"  # Sort mode: "size" or "time"
+  registry_url: ""  # CRFA registry tarball URL (empty = default, "none" = disabled)
 
 node:
   network: "mainnet"  # Cardano network

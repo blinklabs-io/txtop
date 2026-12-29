@@ -16,6 +16,13 @@ as an exposed socat.
 - `REFRESH` - Sets how fast we refresh data (in seconds), defaults to 10
 - `RETRIES` - Sets how many retries before aborting (currently unused)
 
+- `REGISTRY_URL` - Gzipped tarball of the
+    [CRFA offchain data registry](https://github.com/Cardano-Fans/crfa-offchain-data-registry)
+    used to identify contracts, defaults to its `main` branch. It is fetched at
+    startup and cached in the user cache directory, which is used if a later
+    fetch fails. Matches outside the built-in address list show the project's
+    icon, or 📜 when txtop has none for it. Set to `none` to disable.
+
 ## Cardano variables
 
 - `CARDANO_NETWORK` - Sets network to connect to node unless NETWORK is set,
