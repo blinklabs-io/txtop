@@ -172,6 +172,7 @@ type AppConfig struct {
 	MaxBackoff               uint32 `envconfig:"MAX_BACKOFF"                yaml:"max_backoff"`
 	MaxDisplayedTransactions uint32 `envconfig:"MAX_DISPLAYED_TRANSACTIONS" yaml:"max_displayed_transactions"`
 	SortBy                   string `envconfig:"SORT_BY"                    yaml:"sort_by"`
+	RegistryURL              string `envconfig:"REGISTRY_URL"               yaml:"registry_url"`
 }
 
 type NodeConfig struct {
@@ -577,7 +578,7 @@ func buildLegendText() string {
 	)
 	iconRows := [][]string{
 		{"🏹", "🚰", "👁️", "🦛", "💧", "🐱"},
-		{"🅾️", "💦", "🍨", "🦭", "🦸"},
+		{"🅾️", "💦", "🍨", "🦭", "🦸", registryFallbackIcon},
 		{"⚡", "🥩", "🏊", "🏛️", "💲", "Ⓜ️"},
 	}
 	itemRows := make([][]legendItem, len(iconRows))
@@ -771,6 +772,31 @@ func startRefreshLoop(cfg *Config, errorChan chan error) {
 	}(cfg)
 }
 
+// startRegistryLoad fetches the CRFA registry in the background. A failure is
+// logged and leaves the built-in address list in effect.
+func startRegistryLoad(cfg *Config) {
+	url := cfg.App.RegistryURL
+	switch url {
+	case "":
+		url = defaultRegistryURL
+	case registryDisabled:
+		return
+	}
+	go func() {
+		reg, err := LoadRegistry(context.Background(), url)
+		if err != nil {
+			slog.Error("Failed to load CRFA registry", "error", err)
+			return
+		}
+		activeRegistry.Store(reg)
+		slog.Info(
+			"Loaded CRFA registry",
+			"scripts", len(reg.scripts),
+			"addresses", len(reg.addresses),
+		)
+	}()
+}
+
 func main() {
 	cfg, err := LoadConfig()
 	if err != nil {
@@ -794,6 +820,7 @@ func main() {
 			})
 		}
 	}()
+	startRegistryLoad(cfg)
 	initializeData(errorChan)
 	setupUI()
 	startRefreshLoop(cfg, errorChan)
@@ -860,26 +887,27 @@ func sortAndCapTxs(txs []Tx, sortBy string, max int) []Tx {
 // It is the single source of truth for protocol names; buildLegendText sources
 // its labels from this map (Task 10).
 var protocolLabels = map[string]string{
-	"🏹":  "Dexhunter",
-	"🚰":  "DripDropz",
-	"👁️": "Indigo",
-	"🦛":  "JPGstore",
-	"💧":  "Liqwid",
-	"🐱":  "Minswap",
-	"🅾️": "Optim",
-	"💦":  "Splash",
-	"🍨":  "Sundae",
-	"🦭":  "SealVM",
-	"🦸":  "Wingriders",
-	"⚡":  "Strike",
-	"🥩":  "Staking",
-	"🏊":  "SPOs",
-	"🏛️": "Governance",
-	"💲":  "AdaHandle",
-	"Ⓜ️": "Materios",
-	"🕺":  "Silk Toad",
-	"🔵":  "VyFinance",
-	"🧱":  "SteelSwap",
+	"🏹":                  "Dexhunter",
+	"🚰":                  "DripDropz",
+	"👁️":                 "Indigo",
+	"🦛":                  "JPGstore",
+	"💧":                  "Liqwid",
+	"🐱":                  "Minswap",
+	"🅾️":                 "Optim",
+	"💦":                  "Splash",
+	"🍨":                  "Sundae",
+	"🦭":                  "SealVM",
+	"🦸":                  "Wingriders",
+	"⚡":                  "Strike",
+	"🥩":                  "Staking",
+	"🏊":                  "SPOs",
+	"🏛️":                 "Governance",
+	"💲":                  "AdaHandle",
+	"Ⓜ️":                 "Materios",
+	registryFallbackIcon: "Other dApp",
+	"🕺":                  "Silk Toad",
+	"🔵":                  "VyFinance",
+	"🧱":                  "SteelSwap",
 }
 
 // protocolLabelForIcon returns the protocol name for a detected icon, or "" if
@@ -1178,6 +1206,7 @@ func newTxFromLedger(ltx ledger.Transaction, size int) Tx {
 	// icon detection (precedence preserved)
 	icon := ""
 	matchedAddr := ""
+	var registryIcon, registryName string
 	if md != nil {
 		if isMateriosMetadata(md) {
 			icon = "Ⓜ️"
@@ -1186,12 +1215,13 @@ func newTxFromLedger(ltx ledger.Transaction, size int) Tx {
 			icon = i
 		}
 	}
+	outAddrs := make([]lcommon.Address, 0, len(ltx.Outputs()))
 	for _, out := range ltx.Outputs() {
-		addr := out.Address().String()
-		if i := iconFromOutputAddress(addr); i != "" {
-			icon = i
-			matchedAddr = addr
-		}
+		outAddrs = append(outAddrs, out.Address())
+	}
+	if i, a, rIcon, rName := iconFromAddresses(outAddrs); i != "" {
+		icon, matchedAddr = i, a
+		registryIcon, registryName = rIcon, rName
 	}
 	for _, out := range ltx.Outputs() {
 		if sa := out.Address().StakeAddress(); sa != nil {
@@ -1206,7 +1236,7 @@ func newTxFromLedger(ltx ledger.Transaction, size int) Tx {
 	}
 	tx.Icon = icon
 	tx.MatchedAddress = matchedAddr
-	tx.ProtocolLabel = protocolLabelForIcon(icon)
+	tx.ProtocolLabel = resolveProtocolLabel(icon, registryIcon, registryName)
 
 	// inputs
 	for _, in := range ltx.Inputs() {
